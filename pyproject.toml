@@ -1,7 +1,7 @@
 [project]
 name = "llama-index-llms-grok"
-version = "0.1.0"
-description = "LlamaIndex integration for xAI Grok models using the official xai-sdk"
+version = "0.1.1"
+description = "LlamaIndex integration for xAI Grok models with full structured output support, token counting, and native xai-sdk integration"
 authors = [
     {name = "Jose Medina", email = "josemedina@gmail.com"}
 ]
@@ -12,7 +12,7 @@ dependencies = [
     "xai-sdk>=1.4.0,<2.0.0",
     "llama-index-core>=0.14.8"
 ]
-keywords = ["llama-index", "grok", "xai", "llm", "ai", "machine-learning"]
+keywords = ["llama-index", "grok", "xai", "llm", "ai", "machine-learning", "structured-outputs", "pydantic", "reasoning"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
