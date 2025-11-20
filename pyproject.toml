@@ -1,6 +1,6 @@
 [project]
 name = "llama-index-llms-grok"
-version = "0.1.1"
+version = "0.1.2"
 description = "LlamaIndex integration for xAI Grok models with full structured output support, token counting, and native xai-sdk integration"
 authors = [
     {name = "Jose Medina", email = "josemedina@gmail.com"}

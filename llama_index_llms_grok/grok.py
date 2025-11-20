@@ -111,6 +111,33 @@ class Grok(LLM):
                 token_counts["total_tokens"] = token_counts["prompt_tokens"] + token_counts["completion_tokens"]
         
         return token_counts
+    
+    def _response_to_dict(self, response) -> Dict[str, Any]:
+        """Convert xai SDK Response to a serializable dict for LlamaIndex compatibility.
+        
+        LlamaIndex expects raw to be a dict, not a custom object that might not be iterable.
+        """
+        try:
+            # Convert the Response object to a dict that LlamaIndex can handle
+            response_dict = {
+                "id": getattr(response, 'id', None),
+                "content": getattr(response, 'content', None),
+                "role": getattr(response, 'role', None),
+                "finish_reason": getattr(response, 'finish_reason', None),
+            }
+            
+            # Add usage info if available
+            if hasattr(response, 'usage') and response.usage:
+                response_dict["usage"] = {
+                    "prompt_tokens": getattr(response.usage, 'prompt_tokens', None),
+                    "completion_tokens": getattr(response.usage, 'completion_tokens', None),
+                    "total_tokens": getattr(response.usage, 'total_tokens', None),
+                }
+            
+            return response_dict
+        except Exception:
+            # If conversion fails, return empty dict instead of raw object
+            return {}
 
     @llm_chat_callback()
     def chat(self, messages: Sequence[ChatMessage], **kwargs: Any) -> ChatResponse:
@@ -161,7 +188,7 @@ class Grok(LLM):
 
         return ChatResponse(
             message=chat_message,
-            raw=response,  # full proto response for debugging / advanced use
+            raw=self._response_to_dict(response),  # Convert to dict for LlamaIndex compatibility
             additional_kwargs=additional_kwargs,  # Add token counts at response level
         )
 
@@ -208,7 +235,7 @@ class Grok(LLM):
             yield CompletionResponse(
                 text=response.message.content or "",
                 delta=response.delta,
-                raw=response.raw,
+                raw=response.raw if hasattr(response, 'raw') else {},  # Use raw if available, otherwise empty dict
                 additional_kwargs=getattr(response, "additional_kwargs", {}),  # Include token counts if available
             )
 

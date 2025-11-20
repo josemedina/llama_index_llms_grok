@@ -381,6 +381,14 @@ This integration uses xAI's native SDK instead of OpenAI compatibility mode:
 
 ## Changelog
 
+### Version 0.1.2 (2024-11-20)
+
+#### Fixed
+- **CRITICAL**: Fixed `'Response' object is not iterable` error in production usage with query engines
+  - Root cause: LlamaIndex was trying to iterate over raw xai SDK Response object
+  - Solution: Convert Response to dict before passing to LlamaIndex
+  - Now fully compatible with all LlamaIndex features including query engines
+
 ### Version 0.1.1 (2024-11-20)
 
 #### Added

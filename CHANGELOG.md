@@ -5,6 +5,20 @@ All notable changes to llama-index-llms-grok will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2024-11-20
+
+### Fixed
+- **CRITICAL FIX**: Fixed `'Response' object is not iterable` error in production usage
+  - Root cause: LlamaIndex internals were trying to iterate over the raw xai SDK `Response` object
+  - Solution: Convert xai SDK `Response` to a serializable dict before passing to LlamaIndex
+  - Added `_response_to_dict()` helper method to safely convert Response objects
+  - Now `raw` contains a dict instead of the xai SDK Response object, making it compatible with LlamaIndex internals
+- Fixed streaming responses to handle missing `raw` attribute gracefully
+
+### Changed
+- Response `raw` attribute now contains a dict with response metadata instead of the xai SDK Response object
+- Dict includes: id, content, role, finish_reason, and usage information
+
 ## [0.1.1] - 2024-11-20
 
 ### Added
