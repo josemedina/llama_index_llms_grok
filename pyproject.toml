@@ -1,0 +1,37 @@
+[project]
+name = "llama-index-llms-grok"
+version = "0.1.0"
+description = "LlamaIndex integration for xAI Grok models using the official xai-sdk"
+authors = [
+    {name = "Jose Medina", email = "josemedina@gmail.com"}
+]
+license = {text = "MIT"}
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "xai-sdk>=1.4.0,<2.0.0",
+    "llama-index-core>=0.14.8"
+]
+keywords = ["llama-index", "grok", "xai", "llm", "ai", "machine-learning"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/josemedina/llama-index-llms-grok"
+Repository = "https://github.com/josemedina/llama-index-llms-grok"
+Documentation = "https://github.com/josemedina/llama-index-llms-grok#readme"
+"Bug Tracker" = "https://github.com/josemedina/llama-index-llms-grok/issues"
+
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
