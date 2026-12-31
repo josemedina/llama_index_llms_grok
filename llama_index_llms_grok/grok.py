@@ -53,7 +53,8 @@ from .utils import (
     StreamAccumulator,
     parse_tool_arguments,
     to_chat_response,
-    to_xai_message,
+    to_compacted_message,
+    to_xai_messages,
     to_xai_response_format,
     to_xai_tool,
     to_xai_tool_choice,
@@ -240,7 +241,7 @@ class Grok(FunctionCallingLLM):
             **self.additional_kwargs,
             **kwargs,
         }
-        request["messages"] = [to_xai_message(message) for message in messages]
+        request["messages"] = to_xai_messages(messages)
         request["tools"] = [
             to_xai_tool(spec)
             for spec in [*(self.built_in_tools or []), *(request.get("tools") or [])]
@@ -311,6 +312,28 @@ class Grok(FunctionCallingLLM):
                 yield accumulator.add(response, chunk)
 
         return gen()
+
+    # --- Compaction ----------------------------------------------------------
+
+    def compact(self, messages: Sequence[ChatMessage]) -> ChatMessage:
+        """
+        Shrink a conversation into one message that only Grok can read.
+
+        Send the result as the first message of the next request, in place of
+        ``messages``, and the new turns after it.
+        """
+        proto = to_xai_messages(messages)
+        return to_compacted_message(
+            self._get_client().chat.compact_context(model=self.model, messages=proto)
+        )
+
+    async def acompact(self, messages: Sequence[ChatMessage]) -> ChatMessage:
+        """Async version of ``compact``."""
+        proto = to_xai_messages(messages)
+        client = self._get_async_client()
+        return to_compacted_message(
+            await client.chat.compact_context(model=self.model, messages=proto)
+        )
 
     # --- Completion ----------------------------------------------------------
 

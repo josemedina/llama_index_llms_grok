@@ -5,6 +5,21 @@ All notable changes to llama-index-llms-grok will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-31
+
+### Added
+- Documents: `DocumentBlock` with a path, bytes or a URL.
+- Images that Grok generates with `image_generation()` come in the message as
+  `ImageBlock`, and Grok can edit them on later turns. Before, they were lost.
+- `inline_citations` in `additional_kwargs`, with positions in the text.
+- `compact` and `acompact`, to shrink long conversations.
+- `raw["service_tier"]`.
+- A [usage guide](docs/usage.md).
+
+### Changed
+- Long streams no longer copy all the text received so far on every chunk.
+- Requires `xai-sdk` 1.21.
+
 ## [0.2.0] - 2026-12-31
 
 ### Fixed

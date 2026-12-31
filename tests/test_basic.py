@@ -8,6 +8,7 @@ import pytest
 from llama_index.core.base.llms.types import (
     AudioBlock,
     ChatMessage,
+    DocumentBlock,
     ImageBlock,
     TextBlock,
     ThinkingBlock,
@@ -304,6 +305,82 @@ def test_images(xai, llm):
     assert linked.image_url.image_url == "https://example.com/cat.png"
     assert linked.image_url.detail == image_pb2.DETAIL_HIGH
     assert inline.image_url.image_url.startswith("data:image/png;base64,iVBOR")
+
+
+# --- Documents ---
+
+
+def _sent_files(xai):
+    return [c.file for c in xai.request.messages[0].content if c.HasField("file")]
+
+
+def test_document_by_url(xai, llm):
+    xai.answer(reply("ok"))
+    url = "https://example.com/report.pdf"
+    llm.chat([ChatMessage(role="user", blocks=[DocumentBlock(url=url)])])
+    (sent,) = _sent_files(xai)
+    assert sent.url == url
+    assert not sent.data
+
+
+def test_document_by_path(xai, llm, tmp_path):
+    xai.answer(reply("ok"))
+    path = tmp_path / "sales.csv"
+    path.write_text("city,units")
+    llm.chat([ChatMessage(role="user", blocks=[DocumentBlock(path=path)])])
+    (sent,) = _sent_files(xai)
+    assert (sent.data, sent.filename) == (b"city,units", "sales.csv")
+    assert sent.mime_type == "text/csv"
+
+
+def test_document_by_content(xai, llm):
+    xai.answer(reply("ok"))
+    pdf = b"%PDF-1.4 content"
+    blocks = [TextBlock(text="Sum up"), DocumentBlock(data=pdf, title="memo.pdf")]
+    llm.chat([ChatMessage(role="user", blocks=blocks)])
+    (sent,) = _sent_files(xai)
+    assert (sent.data, sent.filename) == (pdf, "memo.pdf")
+    assert sent.mime_type == "application/pdf"
+
+
+# --- Compaction ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_compact(xai, llm, is_async):
+    history = [ChatMessage(role="system", content="Be brief"), *HELLO]
+    compacted = await llm.acompact(history) if is_async else llm.compact(history)
+    assert xai.request.model == "grok-4.7"
+    assert [m.content[0].text for m in xai.request.input] == ["Be brief", "Hello"]
+    assert compacted.additional_kwargs["dropped_message_count"] == 2
+
+    # It survives being stored, and goes first, exactly as xAI returned it.
+    compacted = ChatMessage.model_validate_json(compacted.model_dump_json())
+    xai.answer(reply("ok"))
+    llm.chat([compacted, *HELLO])
+    first, second = xai.request.messages
+    assert first == chat_pb2.Message(
+        role=chat_pb2.ROLE_USER, encrypted_content="COMPACTED"
+    )
+    assert second.content[0].text == "Hello"
+
+
+# --- Options that go straight to the SDK ---
+
+
+def test_sdk_options(xai, make_llm):
+    xai.answer(reply("ok"), reply("ok"))
+    guideline = {"type": "policy", "category": "violence", "behavior": "decline"}
+    llm = make_llm(service_tier="priority", guidelines=[guideline], store_messages=True)
+    response = llm.chat(HELLO)
+    assert response.raw["service_tier"] == "priority"
+    assert len(xai.request.guidelines) == 1
+    assert xai.request.store_messages
+
+    *_, last = llm.stream_chat(HELLO, previous_response_id=response.raw["id"])
+    assert last.raw["service_tier"] == "priority"
+    assert xai.request.previous_response_id == "resp_1"
 
 
 def test_unsupported_content_is_an_error(llm):

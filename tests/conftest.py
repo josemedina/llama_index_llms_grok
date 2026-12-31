@@ -4,6 +4,8 @@ The tests run the real xai-sdk client against it, so what is checked is the requ
 that goes over the wire. Nothing leaves the machine.
 """
 
+import base64
+import json
 from concurrent import futures
 
 import grpc
@@ -34,6 +36,26 @@ def tool_call(
     )
 
 
+def generated_image(data, mime_type="image/png"):
+    """The outputs of a request in which Grok generates an image."""
+    call = tool_call(
+        "imagine_text_to_image",
+        '{"prompt": "x"}',
+        "img_1",
+        chat_pb2.TOOL_CALL_TYPE_IMAGE_GENERATION_TOOL,
+    )
+    call.status = chat_pb2.TOOL_CALL_STATUS_COMPLETED
+    url = f"data:{mime_type};base64,{base64.b64encode(data).decode()}"
+    result = {"__type": "image_generation_result", "result": url}
+    return [
+        reply(tool_calls=[call]),
+        chat_pb2.CompletionMessage(
+            role=chat_pb2.ROLE_TOOL, content=json.dumps(result), tool_calls=[call]
+        ),
+        reply("Here it is"),
+    ]
+
+
 class FakeXAI(chat_pb2_grpc.ChatServicer):
     """Answers with `replies`, in order, and keeps every request it gets.
 
@@ -45,6 +67,7 @@ class FakeXAI(chat_pb2_grpc.ChatServicer):
         self.requests = []
         self.replies = []
         self.citations = []
+        self.server_side_tools = []
         self.barrier = None
 
     def answer(self, *replies):
@@ -62,6 +85,7 @@ class FakeXAI(chat_pb2_grpc.ChatServicer):
             total_tokens=23,
             cached_prompt_text_tokens=3,
             cost_in_usd_ticks=int(COST_USD * TICKS_PER_USD),
+            server_side_tools_used=self.server_side_tools,
         )
 
     def GetCompletion(self, request, context):
@@ -79,6 +103,16 @@ class FakeXAI(chat_pb2_grpc.ChatServicer):
             ],
             usage=self._usage(),
             citations=self.citations,
+            service_tier=request.service_tier,
+        )
+
+    def CompactContext(self, request, context):
+        self.requests.append(request)
+        return chat_pb2.CompactContextResponse(
+            id="cmp_1",
+            encrypted_content="COMPACTED",
+            dropped_message_count=len(request.input),
+            usage=self._usage(),
         )
 
     def GetCompletionChunk(self, request, context):
@@ -90,7 +124,12 @@ class FakeXAI(chat_pb2_grpc.ChatServicer):
             deltas += [{"content": w} for w in _pieces(message.content)]
             # xAI sends each function call whole, in a single chunk.
             deltas += [{"tool_calls": [call]} for call in message.tool_calls]
+            deltas += [{"citations": message.citations}]
             deltas += [{"encrypted_content": message.encrypted_content}]
+            if message.role == chat_pb2.ROLE_TOOL:  # these come whole
+                deltas = [
+                    {"content": message.content, "tool_calls": message.tool_calls}
+                ]
             for delta in deltas:
                 yield chat_pb2.GetChatCompletionChunk(
                     id="resp_1",
@@ -107,6 +146,7 @@ class FakeXAI(chat_pb2_grpc.ChatServicer):
             model=request.model,
             usage=self._usage(),
             citations=self.citations,
+            service_tier=request.service_tier,
         )
 
 
