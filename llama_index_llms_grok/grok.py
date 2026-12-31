@@ -78,13 +78,12 @@ CONTEXT_WINDOWS = {
 }
 
 # https://docs.x.ai/developers/migration/may-15-retirement and the release notes.
-# grok-2 and grok-3-mini are simply gone from the model list.
+# On 2026-12-31 the API served grok-3, grok-4 and the 4 and 4.1 Fast names with
+# grok-4.3, and rejected the rest.
 RETIRED_MODEL_PREFIXES = (
     "grok-2",
     "grok-3",
-    "grok-4-0709",
-    "grok-4-1-fast",
-    "grok-4-fast",
+    "grok-4-",
     "grok-build-0.1",
     "grok-code-fast",
 )
@@ -172,7 +171,7 @@ class Grok(FunctionCallingLLM):
                 DeprecationWarning,
                 stacklevel=2,
             )
-        if model.startswith(RETIRED_MODEL_PREFIXES):
+        if model == "grok-4" or model.startswith(RETIRED_MODEL_PREFIXES):
             warnings.warn(
                 f"xAI has retired '{model}'. Requests may fail, or be served and "
                 f"billed as another model. Use '{DEFAULT_MODEL}' or 'grok-4.3': "

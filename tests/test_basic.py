@@ -67,7 +67,7 @@ def test_multi_agent_model_takes_no_functions():
     assert not llm.metadata.is_function_calling_model
 
 
-@pytest.mark.parametrize("model", ["grok-4-1-fast-reasoning", "grok-3-mini"])
+@pytest.mark.parametrize("model", ["grok-4-1-fast-reasoning", "grok-4", "grok-3-mini"])
 def test_retired_model_warns(model):
     with pytest.warns(UserWarning, match="has retired"):
         Grok(model=model, api_key="k")

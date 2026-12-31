@@ -119,12 +119,13 @@ llm = Grok(reasoning_effort="low")
 response = llm.chat([ChatMessage(role="user", content="Is 2027 a prime number?")])
 
 for block in response.message.blocks:
-    if isinstance(block, ThinkingBlock):
+    if isinstance(block, ThinkingBlock) and block.content:
         print("Reasoning:", block.content)
 print("Answer:", response.message.content)
 ```
 
-When streaming, new reasoning text is in `chunk.additional_kwargs["thinking_delta"]`.
+xAI returns a summary of the reasoning, and often none when the model thinks little. When
+streaming, new reasoning text is in `chunk.additional_kwargs["thinking_delta"]`.
 
 ## Images
 
@@ -159,10 +160,10 @@ From [xAI's model list](https://docs.x.ai/developers/models), December 2026:
 | `grok-4.5` | 500k | `low`, `medium`, `high` (default) |
 | `grok-4.3` | 1M | `none`, `low` (default), `medium` |
 | `grok-4.20-0309-reasoning`, `grok-4.20-0309-non-reasoning` | 1M | |
-| `grok-4.20-multi-agent` | 1M | sets the number of agents; no function calling |
+| `grok-4.20-multi-agent` | 1M | not accepted; pass `agent_count=4` or `16`. No function calling |
 
 Any other model name works too; pass `context_window` if it is not in the table. Models
-that xAI has retired (Grok 2, 3, 4 Fast, 4.1 Fast, Code Fast) give a warning.
+that xAI has retired (Grok 2, 3, 4, 4 Fast, 4.1 Fast, Code Fast) give a warning.
 
 There are two shortcuts: `GrokFast` is `grok-4.3` with reasoning off, and `GrokReasoning` is
 `grok-4.7` at high effort with a one hour timeout.

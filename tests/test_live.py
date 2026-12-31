@@ -5,9 +5,15 @@ XAI_LIVE_TESTS=1 XAI_API_KEY=... pytest tests/test_live.py
 
 import os
 
+import grpc
 import pytest
 from llama_index.core.agent.workflow import FunctionAgent
-from llama_index.core.base.llms.types import ChatMessage, ImageBlock, TextBlock
+from llama_index.core.base.llms.types import (
+    ChatMessage,
+    ImageBlock,
+    TextBlock,
+    ThinkingBlock,
+)
 from llama_index.core.prompts import PromptTemplate
 from pydantic import BaseModel
 from xai_sdk.tools import x_search
@@ -55,6 +61,27 @@ async def test_agent_carries_encrypted_reasoning(llm):
     agent = FunctionAgent(tools=[secret_number], llm=llm)
     assert "7319" in str(await agent.run("What is Alice's secret number?"))
     assert seen
+
+
+def test_encrypted_reasoning_is_accepted_back(llm):
+    question = ChatMessage(role="user", content="Is 2027 a prime number?")
+    answer = llm.chat([question]).message
+    thinking = answer.blocks[0]
+    assert isinstance(thinking, ThinkingBlock)
+    encrypted = thinking.additional_information["encrypted_content"]
+    follow_up = ChatMessage(role="user", content="Are you sure?")
+    assert llm.chat([question, answer, follow_up]).message.content
+
+    # xAI does read it: a damaged one is rejected.
+    damaged = encrypted[:-40] + "A" * 40
+    thinking.additional_information["encrypted_content"] = damaged
+    with pytest.raises(grpc.RpcError, match="decrypt"):
+        llm.chat([question, answer, follow_up])
+
+
+def test_multi_agent():
+    llm = Grok(model="grok-4.20-multi-agent", agent_count=4)
+    assert llm.complete("Say hello.").text
 
 
 def test_structured_output(llm):
