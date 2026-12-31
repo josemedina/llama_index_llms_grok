@@ -1,37 +1,46 @@
 [project]
 name = "llama-index-llms-grok"
-version = "0.1.2"
-description = "LlamaIndex integration for xAI Grok models with full structured output support, token counting, and native xai-sdk integration"
+version = "0.2.0"
+description = "LlamaIndex LLM for xAI's Grok models, built on the official xai-sdk"
 authors = [
     {name = "Jose Medina", email = "josemedina@gmail.com"}
 ]
 license = {text = "MIT"}
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
-    "xai-sdk>=1.4.0,<2.0.0",
-    "llama-index-core>=0.14.8"
+    "xai-sdk>=1.18.0,<2.0.0",
+    "llama-index-core>=0.14.8,<0.15",
 ]
-keywords = ["llama-index", "grok", "xai", "llm", "ai", "machine-learning", "structured-outputs", "pydantic", "reasoning"]
+keywords = ["llama-index", "grok", "xai", "llm", "agents", "function-calling", "structured-outputs"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 
 [project.urls]
-Homepage = "https://github.com/josemedina/llama-index-llms-grok"
-Repository = "https://github.com/josemedina/llama-index-llms-grok"
-Documentation = "https://github.com/josemedina/llama-index-llms-grok#readme"
-"Bug Tracker" = "https://github.com/josemedina/llama-index-llms-grok/issues"
+Homepage = "https://github.com/josemedina/llama_index_llms_grok"
+Repository = "https://github.com/josemedina/llama_index_llms_grok"
+Changelog = "https://github.com/josemedina/llama_index_llms_grok/blob/main/CHANGELOG.md"
+"Bug Tracker" = "https://github.com/josemedina/llama_index_llms_grok/issues"
 
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.9"]
 
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]
 build-backend = "poetry.core.masonry.api"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
