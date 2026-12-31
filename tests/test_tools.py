@@ -1,15 +1,21 @@
 """Function calling, agents and xAI's server-side tools."""
 
 import json
+from base64 import b64encode
 
 import pytest
 from llama_index.core.agent.workflow import FunctionAgent
-from llama_index.core.base.llms.types import ChatMessage, ToolCallBlock
+from llama_index.core.base.llms.types import (
+    ChatMessage,
+    ImageBlock,
+    TextBlock,
+    ToolCallBlock,
+)
 from llama_index.core.tools import FunctionTool
 from xai_sdk.chat import chat_pb2
-from xai_sdk.tools import web_search, x_search
+from xai_sdk.tools import image_generation, mcp, web_search, x_search
 
-from .conftest import reply, tool_call
+from .conftest import generated_image, reply, tool_call
 
 
 def multiply(a: int, b: int) -> int:
@@ -18,6 +24,7 @@ def multiply(a: int, b: int) -> int:
 
 
 TOOL = FunctionTool.from_defaults(multiply)
+PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 16
 CALL = tool_call("multiply", '{"a": 6, "b": 7}')
 
 
@@ -144,3 +151,91 @@ def test_built_in_calls_are_not_handed_to_the_caller(xai, make_llm):
         )
         thinking = response.message.blocks[0]
         assert thinking.additional_information == {"encrypted_content": "ENC2"}
+
+
+def test_remote_mcp(xai, make_llm):
+    xai.answer(reply("ok"))
+    server = mcp(server_url="https://mcp.example.com", server_label="docs")
+    make_llm(built_in_tools=[server]).complete("?")
+    assert xai.request.tools[0].mcp.server_url == "https://mcp.example.com"
+
+
+def test_inline_citations(xai, make_llm):
+    def cite(id, start, **source):
+        return chat_pb2.InlineCitation(
+            id=id, start_index=start, end_index=start + 5, **source
+        )
+
+    citations = [
+        cite("1", 3, web_citation={"url": "https://a.com"}),
+        cite("2", 9, x_citation={"url": "https://x.com/i/status/1"}),
+        cite("3", 15, collections_citation={"file_id": "file_1"}),
+    ]
+    xai.answer(*[reply("Yes[[1]]...", citations=citations)] * 2)
+    llm = make_llm(built_in_tools=[web_search()], include=["inline_citations"])
+    whole = llm.complete("?")
+    *_, streamed = llm.stream_complete("?")
+    assert list(xai.request.include) == [chat_pb2.INCLUDE_OPTION_INLINE_CITATIONS]
+    for response in (whole, streamed):
+        assert response.additional_kwargs["inline_citations"] == [
+            {
+                "id": "1",
+                "start_index": 3,
+                "end_index": 8,
+                "source": "web",
+                "url": "https://a.com",
+            },
+            {
+                "id": "2",
+                "start_index": 9,
+                "end_index": 14,
+                "source": "x",
+                "url": "https://x.com/i/status/1",
+            },
+            {
+                "id": "3",
+                "start_index": 15,
+                "end_index": 20,
+                "source": "collections",
+                "file_id": "file_1",
+            },
+        ]
+
+
+# --- Generated images ---
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+def test_generated_image(xai, make_llm, streaming):
+    xai.answer(generated_image(PNG), reply("Edited"))
+    llm = make_llm(built_in_tools=[image_generation()])
+    question = ChatMessage(role="user", content="Draw a cat")
+    if streaming:
+        *_, response = llm.stream_chat([question])
+    else:
+        response = llm.chat([question])
+    text, image = response.message.blocks
+    assert text == TextBlock(text="Here it is")
+    assert image.resolve_image().read() == PNG
+    assert image.image_mimetype == "image/png"
+    assert not llm.get_tool_calls_from_response(response, error_on_no_tool_call=False)
+
+    # Grok only finds it again as the result of the call that made it.
+    llm.chat([question, response.message, question])
+    _, call, result, answer, _ = xai.request.messages
+    assert call.tool_calls[0].type == chat_pb2.TOOL_CALL_TYPE_IMAGE_GENERATION_TOOL
+    assert result.role == chat_pb2.ROLE_TOOL
+    assert result.tool_call_id == call.tool_calls[0].id
+    sent = json.loads(result.content[0].text)
+    assert sent["__type"] == "image_generation_result"
+    assert sent["result"] == f"data:image/png;base64,{b64encode(PNG).decode()}"
+    assert [c.text for c in answer.content] == ["Here it is"]
+    assert len(response.message.blocks) == 2  # the caller's message is untouched
+
+
+def test_every_generated_image_gets_its_own_call(xai, llm):
+    xai.answer(reply("ok"))
+    images = [ImageBlock(image=PNG), ImageBlock(image=PNG)]
+    llm.chat([ChatMessage(role="assistant", blocks=images)] * 2)
+    ids = [m.tool_call_id for m in xai.request.messages if m.tool_call_id]
+    assert len(set(ids)) == 4

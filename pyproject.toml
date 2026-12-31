@@ -1,6 +1,6 @@
 [project]
 name = "llama-index-llms-grok"
-version = "0.2.0"
+version = "0.3.0"
 description = "LlamaIndex LLM for xAI's Grok models, built on the official xai-sdk"
 authors = [
     {name = "Jose Medina", email = "josemedina@gmail.com"}
@@ -9,7 +9,7 @@ license = {text = "MIT"}
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "xai-sdk>=1.18.0,<2.0.0",
+    "xai-sdk>=1.21.0,<2.0.0",
     "llama-index-core>=0.14.8,<0.15",
 ]
 keywords = ["llama-index", "grok", "xai", "llm", "agents", "function-calling", "structured-outputs"]
@@ -28,6 +28,7 @@ classifiers = [
 [project.urls]
 Homepage = "https://github.com/josemedina/llama_index_llms_grok"
 Repository = "https://github.com/josemedina/llama_index_llms_grok"
+Documentation = "https://github.com/josemedina/llama_index_llms_grok/blob/main/docs/usage.md"
 Changelog = "https://github.com/josemedina/llama_index_llms_grok/blob/main/CHANGELOG.md"
 "Bug Tracker" = "https://github.com/josemedina/llama_index_llms_grok/issues"
 

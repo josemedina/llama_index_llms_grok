@@ -10,13 +10,14 @@ import pytest
 from llama_index.core.agent.workflow import FunctionAgent
 from llama_index.core.base.llms.types import (
     ChatMessage,
+    DocumentBlock,
     ImageBlock,
     TextBlock,
     ThinkingBlock,
 )
 from llama_index.core.prompts import PromptTemplate
 from pydantic import BaseModel
-from xai_sdk.tools import x_search
+from xai_sdk.tools import image_generation, mcp, web_search, x_search
 
 from llama_index_llms_grok import Grok, GrokFast
 
@@ -105,3 +106,57 @@ def test_x_search():
     response = llm.complete("Find one recent post by @xai on X and summarize it.")
     assert response.text
     assert response.additional_kwargs["server_side_tool_usage"]
+
+
+def test_document(llm, tmp_path):
+    path = tmp_path / "units.csv"
+    path.write_text("city,units\nLima,17\nQuito,4242\n")
+    blocks = [TextBlock(text="How many units in Quito?"), DocumentBlock(path=path)]
+    answer = llm.chat([ChatMessage(role="user", blocks=blocks)]).message.content
+    assert "4242" in answer.replace(",", "")
+
+
+def test_generated_image_can_be_edited():
+    llm = Grok(reasoning_effort="low", built_in_tools=[image_generation()])
+    history = [ChatMessage(role="user", content="Draw a plain red circle on white.")]
+    for request in ("Make the circle blue.", None):
+        response = llm.chat(history)
+        assert any(isinstance(b, ImageBlock) for b in response.message.blocks)
+        history += [response.message, ChatMessage(role="user", content=request or "")]
+
+
+def test_inline_citations():
+    llm = Grok(
+        reasoning_effort="low",
+        built_in_tools=[web_search()],
+        include=["inline_citations"],
+    )
+    response = llm.complete("What is the latest Python release? Cite with [[n]] links.")
+    assert response.additional_kwargs["citations"]
+    # Grok decides whether to cite. If it does, the positions have to match.
+    for citation in response.additional_kwargs.get("inline_citations", []):
+        cited = response.text[citation["start_index"] : citation["end_index"]]
+        assert citation["url"] in cited
+
+
+def test_remote_mcp():
+    server = mcp(server_url="https://mcp.deepwiki.com/mcp", server_label="deepwiki")
+    llm = Grok(reasoning_effort="low", built_in_tools=[server])
+    response = llm.complete("Use deepwiki: what is run-llama/llama_index?")
+    assert response.additional_kwargs["server_side_tool_usage"]
+
+
+def test_compact(llm):
+    history = [ChatMessage(role="user", content="My dog is called Bruno.")]
+    history.append(llm.chat(history).message)
+    question = ChatMessage(role="user", content="What is my dog called?")
+    answer = llm.chat([llm.compact(history), question])
+    assert "Bruno" in answer.message.content
+
+
+def test_stored_conversation():
+    llm = Grok(reasoning_effort="low", store_messages=True)
+    first = llm.chat([ChatMessage(role="user", content="My code is 8841.")])
+    question = ChatMessage(role="user", content="What is my code?")
+    second = llm.chat([question], previous_response_id=first.raw["id"])
+    assert "8841" in second.message.content
