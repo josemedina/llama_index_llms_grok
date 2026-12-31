@@ -1,285 +1,419 @@
-"""xAI Grok LLM integration for LlamaIndex using the official xai-sdk."""
+"""xAI Grok LLM integration for LlamaIndex, built on the official xai-sdk."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import os
-from typing import Any, AsyncGenerator, Generator, Optional, Sequence, Dict, Type, Union
+import warnings
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncGenerator,
+    Dict,
+    Generator,
+    List,
+    Literal,
+    Optional,
+    Sequence,
+    Type,
+    Union,
+)
 
-from llama_index.core.llms import (
+import llama_index.core.instrumentation as instrument
+from llama_index.core.base.llms.generic_utils import (
+    achat_to_completion_decorator,
+    astream_chat_to_completion_decorator,
+    chat_to_completion_decorator,
+    stream_chat_to_completion_decorator,
+)
+from llama_index.core.base.llms.types import (
     ChatMessage,
     ChatResponse,
+    ChatResponseAsyncGen,
+    ChatResponseGen,
     CompletionResponse,
+    CompletionResponseAsyncGen,
+    CompletionResponseGen,
     LLMMetadata,
+    MessageRole,
+    ToolCallBlock,
 )
-from llama_index.core.llms.callbacks import llm_chat_callback
-from llama_index.core.llms.llm import LLM
-from llama_index.core.bridge.pydantic import BaseModel, Field, PrivateAttr
+from llama_index.core.bridge.pydantic import Field, PrivateAttr
+from llama_index.core.llms.callbacks import llm_chat_callback, llm_completion_callback
+from llama_index.core.llms.function_calling import FunctionCallingLLM
+from llama_index.core.llms.llm import ToolSelection
+from llama_index.core.program.streaming_utils import (
+    process_streaming_content_incremental,
+)
 from llama_index.core.prompts import PromptTemplate
-from llama_index.core.types import Model
-from xai_sdk import Client
-from xai_sdk.chat import user, system, assistant  # helpers for message objects
+from llama_index.core.types import Model, PydanticProgramMode
+from xai_sdk import AsyncClient, Client
 
-class Grok(LLM):
-    """xAI Grok LLM."""
-    
-    model: str = Field(
-        default="grok-4-1-fast-reasoning",
-        description="The Grok model to use (e.g., 'grok-4-1-fast-reasoning', 'grok-4-1-fast-non-reasoning', 'grok-4-fast-reasoning')"
-    )
+from .utils import (
+    StreamAccumulator,
+    parse_tool_arguments,
+    to_chat_response,
+    to_xai_message,
+    to_xai_response_format,
+    to_xai_tool,
+    to_xai_tool_choice,
+)
+
+if TYPE_CHECKING:
+    from llama_index.core.tools.types import BaseTool
+
+dispatcher = instrument.get_dispatcher(__name__)
+
+DEFAULT_MODEL = "grok-4.7"
+DEFAULT_CONTEXT_WINDOW = 131_072
+
+# https://docs.x.ai/developers/models (checked 2026-12-31). Matched by prefix, so
+# dated and "-latest" names resolve too.
+CONTEXT_WINDOWS = {
+    "grok-4.7": 500_000,
+    "grok-4.6": 500_000,
+    "grok-4.5": 500_000,
+    "grok-4.3": 1_000_000,
+    "grok-4.20": 1_000_000,
+}
+
+# https://docs.x.ai/developers/migration/may-15-retirement and the release notes.
+# grok-2 and grok-3-mini are simply gone from the model list.
+RETIRED_MODEL_PREFIXES = (
+    "grok-2",
+    "grok-3",
+    "grok-4-0709",
+    "grok-4-1-fast",
+    "grok-4-fast",
+    "grok-build-0.1",
+    "grok-code-fast",
+)
+
+ReasoningEffort = Literal["none", "low", "medium", "high", "xhigh"]
+
+
+class Grok(FunctionCallingLLM):
+    """
+    xAI Grok LLM.
+
+    Any keyword argument that is not a field below is sent to the xai-sdk
+    ``chat.create`` call on every request (``top_p``, ``seed``, ``service_tier``...).
+
+    Examples:
+        ```python
+        from llama_index_llms_grok import Grok
+
+        llm = Grok(model="grok-4.7", reasoning_effort="low")  # reads XAI_API_KEY
+        print(llm.complete("What is the capital of France?"))
+        ```
+
+    """
+
+    model: str = Field(default=DEFAULT_MODEL, description="The Grok model to use.")
     api_key: Optional[str] = Field(
         default=None,
-        description="xAI API key. If not provided, will use XAI_API_KEY environment variable."
+        description="xAI API key. Defaults to the XAI_API_KEY environment variable.",
+        exclude=True,
+        repr=False,
     )
-    timeout: Optional[int] = Field(
+    api_host: Optional[str] = Field(
         default=None,
-        description="Request timeout in seconds (e.g., 3600 for reasoning models)"
+        description="API host, e.g. a regional endpoint. Defaults to the SDK's.",
     )
-    show_reasoning: bool = Field(
-        default=False,
-        description="Whether to include reasoning/thinking content in responses"
+    timeout: Optional[float] = Field(
+        default=None,
+        description="Request timeout in seconds. Defaults to the SDK's (27 minutes).",
     )
-    
-    _client: Client = PrivateAttr()
-    _extra_kwargs: Dict[str, Any] = PrivateAttr(default_factory=dict)
-    
+    temperature: Optional[float] = Field(
+        default=None, description="Sampling temperature.", ge=0.0, le=2.0
+    )
+    max_tokens: Optional[int] = Field(
+        default=None, description="Maximum number of tokens to generate.", gt=0
+    )
+    reasoning_effort: Optional[ReasoningEffort] = Field(
+        default=None,
+        description="How hard the model thinks. Accepted values depend on the model.",
+    )
+    use_encrypted_content: bool = Field(
+        default=True,
+        description=(
+            "Ask for Grok's encrypted reasoning, so that it can be sent back on the "
+            "next turn. Without it, the model loses its reasoning between tool calls."
+        ),
+    )
+    built_in_tools: Optional[List[Any]] = Field(
+        default=None,
+        description="Tools that run on xAI's servers, from `xai_sdk.tools`.",
+        exclude=True,
+    )
+    context_window: Optional[int] = Field(
+        default=None, description="Override the context window known for the model."
+    )
+    additional_kwargs: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Extra arguments for the xai-sdk `chat.create` call.",
+    )
+
+    _client: Optional[Client] = PrivateAttr(default=None)
+    _async_clients: Dict[asyncio.AbstractEventLoop, AsyncClient] = PrivateAttr(
+        default_factory=dict
+    )
+
     def __init__(
         self,
-        model: str = "grok-4-1-fast-reasoning",
+        model: str = DEFAULT_MODEL,
         api_key: Optional[str] = None,
-        timeout: Optional[int] = None,
-        show_reasoning: bool = False,
         **kwargs: Any,
     ) -> None:
-        super().__init__(
-            model=model,
-            api_key=api_key,
-            timeout=timeout,
-            show_reasoning=show_reasoning,
-        )
-        self._client = Client(
-            api_key=self.api_key or os.getenv("XAI_API_KEY"),
-            timeout=self.timeout
-        )
-        self._extra_kwargs = kwargs or {}  # temperature, max_tokens, etc.
+        if kwargs.pop("show_reasoning", None) is not None:
+            warnings.warn(
+                "`show_reasoning` has no effect: reasoning is always returned as a "
+                "ThinkingBlock, apart from the text.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        if model.startswith(RETIRED_MODEL_PREFIXES):
+            warnings.warn(
+                f"xAI has retired '{model}'. Requests may fail, or be served and "
+                f"billed as another model. Use '{DEFAULT_MODEL}' or 'grok-4.3': "
+                "https://docs.x.ai/developers/models",
+                UserWarning,
+                stacklevel=2,
+            )
+        api_key = api_key or os.getenv("XAI_API_KEY")
+        if not api_key:
+            raise ValueError("Pass `api_key` or set the XAI_API_KEY variable.")
+
+        fields = type(self).model_fields
+        extra = {k: kwargs.pop(k) for k in list(kwargs) if k not in fields}
+        kwargs["additional_kwargs"] = {**extra, **kwargs.get("additional_kwargs", {})}
+        super().__init__(model=model, api_key=api_key, **kwargs)
+
+    @classmethod
+    def class_name(cls) -> str:
+        return "Grok"
 
     @property
     def metadata(self) -> LLMMetadata:
         """LLM metadata."""
-        # Context window varies by model
-        context_windows = {
-            "grok-4-1-fast-reasoning": 2000000,
-            "grok-4-1-fast-non-reasoning": 2000000,
-            "grok-4-fast-reasoning": 2000000,
-            "grok-4-fast-non-reasoning": 2000000,
-            "grok-code-fast-1": 256000,
-            "grok-4-0709": 256000,
-            "grok-3": 131072,
-            "grok-3-mini": 131072,
-            "grok-2-1212": 131072,
-            "grok-2-vision-1212": 32768,
-        }
-        context_window = context_windows.get(self.model, 131072)
-        
+        known = (w for m, w in CONTEXT_WINDOWS.items() if self.model.startswith(m))
         return LLMMetadata(
-            context_window=context_window,
-            num_output=32768,  # Safe default, can be overridden
+            context_window=self.context_window or next(known, DEFAULT_CONTEXT_WINDOW),
+            num_output=self.max_tokens or -1,
             model_name=self.model,
             is_chat_model=True,
-            is_function_calling_model=True,
-            is_retrieval_model=False,
+            # The multi-agent variant takes xAI's built-in tools only.
+            is_function_calling_model="multi-agent" not in self.model,
         )
 
-    def _get_response_token_counts(self, response: Any) -> Dict[str, Any]:
-        """Extract token usage from xAI SDK response."""
-        token_counts = {}
-        
-        # Try to extract token usage from response
-        # xAI SDK response has usage information
-        if hasattr(response, "usage"):
-            usage = response.usage
-            if hasattr(usage, "prompt_tokens"):
-                token_counts["prompt_tokens"] = usage.prompt_tokens
-            if hasattr(usage, "completion_tokens"):
-                token_counts["completion_tokens"] = usage.completion_tokens
-            if hasattr(usage, "total_tokens"):
-                token_counts["total_tokens"] = usage.total_tokens
-            
-            # Calculate total if not provided
-            if "total_tokens" not in token_counts and "prompt_tokens" in token_counts and "completion_tokens" in token_counts:
-                token_counts["total_tokens"] = token_counts["prompt_tokens"] + token_counts["completion_tokens"]
-        
-        return token_counts
-    
-    def _response_to_dict(self, response) -> Dict[str, Any]:
-        """Convert xai SDK Response to a serializable dict for LlamaIndex compatibility.
-        
-        LlamaIndex expects raw to be a dict, not a custom object that might not be iterable.
-        """
-        try:
-            # Convert the Response object to a dict that LlamaIndex can handle
-            response_dict = {
-                "id": getattr(response, 'id', None),
-                "content": getattr(response, 'content', None),
-                "role": getattr(response, 'role', None),
-                "finish_reason": getattr(response, 'finish_reason', None),
-            }
-            
-            # Add usage info if available
-            if hasattr(response, 'usage') and response.usage:
-                response_dict["usage"] = {
-                    "prompt_tokens": getattr(response.usage, 'prompt_tokens', None),
-                    "completion_tokens": getattr(response.usage, 'completion_tokens', None),
-                    "total_tokens": getattr(response.usage, 'total_tokens', None),
-                }
-            
-            return response_dict
-        except Exception:
-            # If conversion fails, return empty dict instead of raw object
-            return {}
+    # --- Requests ------------------------------------------------------------
+
+    def _client_kwargs(self) -> Dict[str, Any]:
+        kwargs: Dict[str, Any] = {"api_key": self.api_key, "timeout": self.timeout}
+        if self.api_host:
+            kwargs["api_host"] = self.api_host
+        return kwargs
+
+    def _get_client(self) -> Client:
+        if self._client is None:
+            self._client = Client(**self._client_kwargs())
+        return self._client
+
+    def _get_async_client(self) -> AsyncClient:
+        # An async gRPC channel belongs to the event loop it was created in.
+        loop = asyncio.get_running_loop()
+        if loop not in self._async_clients:
+            for old in [item for item in self._async_clients if item.is_closed()]:
+                del self._async_clients[old]
+            self._async_clients[loop] = AsyncClient(**self._client_kwargs())
+        return self._async_clients[loop]
+
+    def _request(
+        self, messages: Sequence[ChatMessage], **kwargs: Any
+    ) -> Dict[str, Any]:
+        """Build the arguments for the xai-sdk ``chat.create`` call."""
+        request = {
+            "model": self.model,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "reasoning_effort": self.reasoning_effort,
+            "use_encrypted_content": self.use_encrypted_content,
+            **self.additional_kwargs,
+            **kwargs,
+        }
+        request["messages"] = [to_xai_message(message) for message in messages]
+        request["tools"] = [
+            to_xai_tool(spec)
+            for spec in [*(self.built_in_tools or []), *(request.get("tools") or [])]
+        ] or None
+        if request.get("tool_choice") is not None:
+            request["tool_choice"] = to_xai_tool_choice(request["tool_choice"])
+        request["response_format"] = to_xai_response_format(
+            request.get("response_format")
+        )
+        return {key: value for key, value in request.items() if value is not None}
+
+    # --- Chat ----------------------------------------------------------------
 
     @llm_chat_callback()
     def chat(self, messages: Sequence[ChatMessage], **kwargs: Any) -> ChatResponse:
-        # Convert LlamaIndex messages → xai-sdk message objects
-        xai_messages = []
-        for msg in messages:
-            role_map = {
-                "system": system,
-                "user": user,
-                "assistant": assistant,
-            }
-            role_func = role_map.get(msg.role.value, user)
-            content = msg.content if isinstance(msg.content, str) else msg.content[0].get("text", "") if msg.content else ""
-            xai_messages.append(role_func(content))
+        return self._chat(messages, **kwargs)
 
-        chat = self._client.chat.create(
-            model=self.model,
-            messages=xai_messages,
-            **self._extra_kwargs,
-            **kwargs,
-        )
+    def _chat(self, messages: Sequence[ChatMessage], **kwargs: Any) -> ChatResponse:
+        chat = self._get_client().chat.create(**self._request(messages, **kwargs))
+        return to_chat_response(chat.sample())
 
-        response = chat.sample()  # sync call
+    @llm_chat_callback()
+    async def achat(
+        self, messages: Sequence[ChatMessage], **kwargs: Any
+    ) -> ChatResponse:
+        return await self._achat(messages, **kwargs)
 
-        content = response.content or ""
-        reasoning_content: Optional[str] = None
+    async def _achat(
+        self, messages: Sequence[ChatMessage], **kwargs: Any
+    ) -> ChatResponse:
+        client = self._get_async_client()
+        chat = client.chat.create(**self._request(messages, **kwargs))
+        return to_chat_response(await chat.sample())
 
-        # Grok reasoning models return <thinking>...</thinking> blocks
-        if "<thinking>" in content.lower() and not self.show_reasoning:
-            parts = content.split("</thinking>", 1)
-            if len(parts) > 1:
-                reasoning_content = parts[0].split("<thinking>", 1)[1].strip()
-                content = parts[1].strip()
-            else:
-                # malformed, just use full
-                reasoning_content = parts[0].strip()
+    @llm_chat_callback()
+    def stream_chat(
+        self, messages: Sequence[ChatMessage], **kwargs: Any
+    ) -> ChatResponseGen:
+        return self._stream_chat(messages, **kwargs)
 
-        # Build additional_kwargs with token counts and reasoning
-        additional_kwargs = self._get_response_token_counts(response)
-        if reasoning_content:
-            additional_kwargs["reasoning_content"] = reasoning_content
+    def _stream_chat(
+        self, messages: Sequence[ChatMessage], **kwargs: Any
+    ) -> ChatResponseGen:
+        chat = self._get_client().chat.create(**self._request(messages, **kwargs))
 
-        chat_message = ChatMessage(
-            role="assistant",
-            content=content,
-            additional_kwargs=additional_kwargs if additional_kwargs else {},
-        )
+        def gen() -> ChatResponseGen:
+            accumulator = StreamAccumulator()
+            for response, chunk in chat.stream():
+                yield accumulator.add(response, chunk)
 
-        return ChatResponse(
-            message=chat_message,
-            raw=self._response_to_dict(response),  # Convert to dict for LlamaIndex compatibility
-            additional_kwargs=additional_kwargs,  # Add token counts at response level
-        )
+        return gen()
 
-    def complete(self, prompt: str, formatted: bool = False, **kwargs: Any) -> CompletionResponse:
-        # complete() uses chat with single user message (standard LlamaIndex pattern)
-        response = self.chat([ChatMessage(role="user", content=prompt)], **kwargs)
-        return CompletionResponse(
-            text=response.message.content or "",
-            raw=response.raw,
-            additional_kwargs=response.additional_kwargs,  # Include token counts
-        )
+    @llm_chat_callback()
+    async def astream_chat(
+        self, messages: Sequence[ChatMessage], **kwargs: Any
+    ) -> ChatResponseAsyncGen:
+        return await self._astream_chat(messages, **kwargs)
 
-    # Optional but recommended: streaming (very easy with xai-sdk)
-    def stream_chat(self, messages: Sequence[ChatMessage], **kwargs: Any) -> Generator[ChatResponse, None, None]:
-        # Convert LlamaIndex messages → xai-sdk message objects
-        xai_messages = []
-        for msg in messages:
-            role_map = {
-                "system": system,
-                "user": user,
-                "assistant": assistant,
-            }
-            role_func = role_map.get(msg.role.value, user)
-            content = msg.content if isinstance(msg.content, str) else msg.content[0].get("text", "") if msg.content else ""
-            xai_messages.append(role_func(content))
+    async def _astream_chat(
+        self, messages: Sequence[ChatMessage], **kwargs: Any
+    ) -> ChatResponseAsyncGen:
+        client = self._get_async_client()
+        chat = client.chat.create(**self._request(messages, **kwargs))
 
-        chat = self._client.chat.create(model=self.model, messages=xai_messages, **self._extra_kwargs, **kwargs)
+        async def gen() -> ChatResponseAsyncGen:
+            accumulator = StreamAccumulator()
+            async for response, chunk in chat.stream():
+                yield accumulator.add(response, chunk)
 
-        accumulated = ""
-        for partial_response, delta in chat.stream():
-            delta_text = delta.content or ""
-            accumulated += delta_text
-            yield ChatResponse(
-                message=ChatMessage(role="assistant", content=delta_text),
-                delta=delta_text,
+        return gen()
+
+    # --- Completion ----------------------------------------------------------
+
+    @llm_completion_callback()
+    def complete(
+        self, prompt: str, formatted: bool = False, **kwargs: Any
+    ) -> CompletionResponse:
+        return chat_to_completion_decorator(self._chat)(prompt, **kwargs)
+
+    @llm_completion_callback()
+    async def acomplete(
+        self, prompt: str, formatted: bool = False, **kwargs: Any
+    ) -> CompletionResponse:
+        return await achat_to_completion_decorator(self._achat)(prompt, **kwargs)
+
+    @llm_completion_callback()
+    def stream_complete(
+        self, prompt: str, formatted: bool = False, **kwargs: Any
+    ) -> CompletionResponseGen:
+        return stream_chat_to_completion_decorator(self._stream_chat)(prompt, **kwargs)
+
+    @llm_completion_callback()
+    async def astream_complete(
+        self, prompt: str, formatted: bool = False, **kwargs: Any
+    ) -> CompletionResponseAsyncGen:
+        stream = astream_chat_to_completion_decorator(self._astream_chat)
+        return await stream(prompt, **kwargs)
+
+    # --- Tools ---------------------------------------------------------------
+
+    def _prepare_chat_with_tools(
+        self,
+        tools: Sequence["BaseTool"],
+        user_msg: Optional[Union[str, ChatMessage]] = None,
+        chat_history: Optional[List[ChatMessage]] = None,
+        verbose: bool = False,
+        allow_parallel_tool_calls: bool = False,
+        tool_required: bool = False,
+        tool_choice: Optional[Union[str, Dict[str, Any]]] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        messages = list(chat_history or [])
+        if isinstance(user_msg, str):
+            user_msg = ChatMessage(role=MessageRole.USER, content=user_msg)
+        if user_msg:
+            messages.append(user_msg)
+
+        prepared: Dict[str, Any] = {"messages": messages, **kwargs}
+        if tools:
+            prepared["tools"] = [
+                tool.metadata.to_openai_tool(skip_length_check=True) for tool in tools
+            ]
+            prepared["tool_choice"] = tool_choice or (
+                "required" if tool_required else "auto"
             )
+            prepared["parallel_tool_calls"] = allow_parallel_tool_calls
+        return prepared
 
-        # After stream, optionally strip reasoning from final accumulated if !show_reasoning
-        # (or expose both – up to you)
-
-    def stream_complete(self, prompt: str, formatted: bool = False, **kwargs: Any) -> Generator[CompletionResponse, None, None]:
-        """Stream completion responses."""
-        for response in self.stream_chat([ChatMessage(role="user", content=prompt)], **kwargs):
-            yield CompletionResponse(
-                text=response.message.content or "",
-                delta=response.delta,
-                raw=response.raw if hasattr(response, 'raw') else {},  # Use raw if available, otherwise empty dict
-                additional_kwargs=getattr(response, "additional_kwargs", {}),  # Include token counts if available
+    def get_tool_calls_from_response(
+        self,
+        response: ChatResponse,
+        error_on_no_tool_call: bool = True,
+        **kwargs: Any,
+    ) -> List[ToolSelection]:
+        """Return the tool calls that the caller has to execute."""
+        calls = [b for b in response.message.blocks if isinstance(b, ToolCallBlock)]
+        if not calls and error_on_no_tool_call:
+            raise ValueError("Expected at least one tool call, but got none.")
+        return [
+            ToolSelection(
+                tool_id=call.tool_call_id or "",
+                tool_name=call.tool_name,
+                tool_kwargs=parse_tool_arguments(call.tool_kwargs),
             )
+            for call in calls
+        ]
 
-    # Async methods (required by LlamaIndex LLM interface)
-    async def achat(self, messages: Sequence[ChatMessage], **kwargs: Any) -> ChatResponse:
-        """Async chat - wraps sync method."""
-        return await asyncio.get_event_loop().run_in_executor(
-            None, lambda: self.chat(messages, **kwargs)
-        )
+    # --- Structured outputs --------------------------------------------------
+    #
+    # By default the JSON schema goes in `response_format` and xAI enforces it. With
+    # any other `pydantic_program_mode`, LlamaIndex's own programs are used.
 
-    async def acomplete(self, prompt: str, formatted: bool = False, **kwargs: Any) -> CompletionResponse:
-        """Async complete - wraps sync method."""
-        return await asyncio.get_event_loop().run_in_executor(
-            None, lambda: self.complete(prompt, formatted=formatted, **kwargs)
-        )
+    def _structured_request(
+        self,
+        output_cls: Type[Model],
+        prompt: PromptTemplate,
+        llm_kwargs: Optional[Dict[str, Any]],
+        prompt_args: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        return {
+            **(llm_kwargs or {}),
+            "messages": self._extend_messages(prompt.format_messages(**prompt_args)),
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": output_cls.__name__,
+                    "schema": output_cls.model_json_schema(),
+                },
+            },
+        }
 
-    async def astream_chat(self, messages: Sequence[ChatMessage], **kwargs: Any) -> AsyncGenerator[ChatResponse, None]:
-        """Async stream chat - wraps sync method."""
-        for chunk in self.stream_chat(messages, **kwargs):
-            yield chunk
-
-    async def astream_complete(self, prompt: str, formatted: bool = False, **kwargs: Any) -> AsyncGenerator[CompletionResponse, None]:
-        """Async stream complete - wraps sync method."""
-        for chunk in self.stream_complete(prompt, formatted=formatted, **kwargs):
-            yield chunk
-
-    # Structured Output Support
-    def _generate_json_schema_prompt(self, output_cls: Type[Model]) -> str:
-        """Generate a prompt with JSON schema from Pydantic model."""
-        schema = output_cls.model_json_schema()
-        schema_str = json.dumps(schema, indent=2)
-        
-        prompt = f"""You must respond with valid JSON that matches this exact schema:
-
-{schema_str}
-
-IMPORTANT:
-- Return ONLY the JSON object, no other text
-- Do not include markdown formatting or code blocks
-- Ensure all required fields are present
-- Follow the exact structure defined in the schema
-"""
-        return prompt
-
+    @dispatcher.span
     def structured_predict(
         self,
         output_cls: Type[Model],
@@ -287,65 +421,16 @@ IMPORTANT:
         llm_kwargs: Optional[Dict[str, Any]] = None,
         **prompt_args: Any,
     ) -> Model:
-        """
-        Structured prediction - returns a Pydantic model instance.
-        
-        This method enables structured outputs for LLMTextCompletionProgram and as_structured_llm().
-        
-        Args:
-            output_cls: Pydantic BaseModel class to structure the output
-            prompt: Prompt template to use
-            llm_kwargs: Additional arguments for the LLM call
-            **prompt_args: Arguments to format the prompt with
-            
-        Returns:
-            Instance of output_cls with the structured data
-            
-        Example:
-            ```python
-            from pydantic import BaseModel
-            from llama_index.core.prompts import PromptTemplate
-            from llama_index_llms_grok import Grok
-            
-            class Person(BaseModel):
-                name: str
-                age: int
-            
-            llm = Grok()
-            prompt = PromptTemplate("Extract person info: {text}")
-            person = llm.structured_predict(Person, prompt, text="John is 30")
-            ```
-        """
-        # Format the user prompt
-        formatted_prompt = prompt.format(**prompt_args)
-        
-        # Add schema instructions
-        schema_prompt = self._generate_json_schema_prompt(output_cls)
-        full_prompt = f"{formatted_prompt}\n\n{schema_prompt}"
-        
-        # Get response
-        llm_kwargs = llm_kwargs or {}
-        response = self.complete(full_prompt, **llm_kwargs)
-        
-        # Parse and validate JSON response
-        try:
-            # Clean the response text (remove markdown if present)
-            text = response.text.strip()
-            if text.startswith("```json"):
-                text = text.split("```json")[1].split("```")[0].strip()
-            elif text.startswith("```"):
-                text = text.split("```")[1].split("```")[0].strip()
-            
-            # Parse JSON
-            data = json.loads(text)
-            
-            # Validate and return Pydantic model
-            return output_cls(**data)
-        except (json.JSONDecodeError, ValueError) as e:
-            raise ValueError(
-                f"Failed to parse structured output. Response was: {response.text[:500]}..."
-            ) from e
+        """Return an instance of ``output_cls``."""
+        if self.pydantic_program_mode != PydanticProgramMode.DEFAULT:
+            return super().structured_predict(
+                output_cls, prompt, llm_kwargs=llm_kwargs, **prompt_args
+            )
+        request = self._structured_request(output_cls, prompt, llm_kwargs, prompt_args)
+        response = self.chat(**request)
+        return output_cls.model_validate_json(response.message.content or "")
 
+    @dispatcher.span
     async def astructured_predict(
         self,
         output_cls: Type[Model],
@@ -353,116 +438,101 @@ IMPORTANT:
         llm_kwargs: Optional[Dict[str, Any]] = None,
         **prompt_args: Any,
     ) -> Model:
-        """
-        Async structured prediction - returns a Pydantic model instance.
-        
-        See structured_predict() for details.
-        """
-        # Use run_in_executor for async
-        return await asyncio.get_event_loop().run_in_executor(
-            None,
-            lambda: self.structured_predict(output_cls, prompt, llm_kwargs, **prompt_args)
-        )
+        """Return an instance of ``output_cls``."""
+        if self.pydantic_program_mode != PydanticProgramMode.DEFAULT:
+            return await super().astructured_predict(
+                output_cls, prompt, llm_kwargs=llm_kwargs, **prompt_args
+            )
+        request = self._structured_request(output_cls, prompt, llm_kwargs, prompt_args)
+        response = await self.achat(**request)
+        return output_cls.model_validate_json(response.message.content or "")
 
-    def stream_structured_predict(
+    def _structured_stream_call(
         self,
         output_cls: Type[Model],
         prompt: PromptTemplate,
         llm_kwargs: Optional[Dict[str, Any]] = None,
         **prompt_args: Any,
-    ) -> Generator[Model, None, None]:
-        """
-        Stream structured predictions as they're generated.
-        
-        Note: For JSON outputs, this yields partial models as more data arrives.
-        The final yield will be the complete, validated model.
-        """
-        # Format the user prompt
-        formatted_prompt = prompt.format(**prompt_args)
-        
-        # Add schema instructions
-        schema_prompt = self._generate_json_schema_prompt(output_cls)
-        full_prompt = f"{formatted_prompt}\n\n{schema_prompt}"
-        
-        # Get streaming response
-        llm_kwargs = llm_kwargs or {}
-        accumulated_text = ""
-        
-        for chunk in self.stream_complete(full_prompt, **llm_kwargs):
-            accumulated_text += chunk.delta or ""
-            
-            # Try to parse accumulated text
-            try:
-                text = accumulated_text.strip()
-                if text.startswith("```json"):
-                    text = text.split("```json")[1].split("```")[0].strip()
-                elif text.startswith("```"):
-                    text = text.split("```")[1].split("```")[0].strip()
-                
-                if text:
-                    data = json.loads(text)
-                    yield output_cls(**data)
-            except (json.JSONDecodeError, ValueError):
-                # Not yet valid JSON, continue accumulating
-                continue
+    ) -> Generator[Any, None, None]:
+        if self.pydantic_program_mode != PydanticProgramMode.DEFAULT:
+            yield from super()._structured_stream_call(
+                output_cls, prompt, llm_kwargs, **prompt_args
+            )
+            return
+        request = self._structured_request(output_cls, prompt, llm_kwargs, prompt_args)
+        current = None
+        for response in self.stream_chat(**request):
+            current = process_streaming_content_incremental(
+                response, output_cls, current
+            )
+            yield current
 
-    async def astream_structured_predict(
+    async def _structured_astream_call(
         self,
         output_cls: Type[Model],
         prompt: PromptTemplate,
         llm_kwargs: Optional[Dict[str, Any]] = None,
         **prompt_args: Any,
-    ) -> AsyncGenerator[Model, None]:
-        """
-        Async stream structured predictions.
-        
-        See stream_structured_predict() for details.
-        """
-        for partial_output in self.stream_structured_predict(
-            output_cls, prompt, llm_kwargs, **prompt_args
-        ):
-            yield partial_output
+    ) -> AsyncGenerator[Any, None]:
+        if self.pydantic_program_mode != PydanticProgramMode.DEFAULT:
+            return await super()._structured_astream_call(
+                output_cls, prompt, llm_kwargs, **prompt_args
+            )
+        request = self._structured_request(output_cls, prompt, llm_kwargs, prompt_args)
+
+        async def gen() -> AsyncGenerator[Any, None]:
+            current = None
+            async for response in await self.astream_chat(**request):
+                current = process_streaming_content_incremental(
+                    response, output_cls, current
+                )
+                yield current
+
+        return gen()
 
 
-# Convenience subclasses
 class GrokReasoning(Grok):
-    """Grok with reasoning/thinking enabled (uses reasoning tokens)."""
-    def __init__(self, **kwargs: Any):
-        kwargs.setdefault("model", "grok-4-1-fast-reasoning")
-        kwargs.setdefault("timeout", 3600)  # reasoning models can take long
+    """Grok 4.7 at high reasoning effort, with a one hour timeout."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        kwargs.setdefault("reasoning_effort", "high")
+        kwargs.setdefault("timeout", 3600)
         super().__init__(**kwargs)
 
 
 class GrokFast(Grok):
-    """Grok optimized for speed without reasoning tokens."""
-    def __init__(self, **kwargs: Any):
-        kwargs.setdefault("model", "grok-4-1-fast-non-reasoning")
+    """Grok 4.3 with reasoning turned off, the only current model that allows it."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        kwargs.setdefault("model", "grok-4.3")
+        kwargs.setdefault("reasoning_effort", "none")
         super().__init__(**kwargs)
 
 
-class GrokCode(Grok):
-    """Grok optimized for code generation and analysis."""
-    def __init__(self, **kwargs: Any):
-        kwargs.setdefault("model", "grok-code-fast-1")
+class _RetiredModelClass(Grok):
+    """Base for the classes named after models that xAI has retired."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        warnings.warn(
+            f"{type(self).__name__} is deprecated because xAI retired its model. It "
+            f"now uses '{DEFAULT_MODEL}'; use Grok(model=...) instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         super().__init__(**kwargs)
 
 
-class GrokVision(Grok):
-    """Grok with vision capabilities for image understanding."""
-    def __init__(self, **kwargs: Any):
-        kwargs.setdefault("model", "grok-2-vision-1212")
-        super().__init__(**kwargs)
+class GrokCode(_RetiredModelClass):
+    """Deprecated: use ``Grok()``."""
 
 
-class Grok3(Grok):
-    """Grok 3 model."""
-    def __init__(self, **kwargs: Any):
-        kwargs.setdefault("model", "grok-3")
-        super().__init__(**kwargs)
+class GrokVision(_RetiredModelClass):
+    """Deprecated: use ``Grok()``, which takes images."""
 
 
-class Grok3Mini(Grok):
-    """Grok 3 Mini - lightweight version."""
-    def __init__(self, **kwargs: Any):
-        kwargs.setdefault("model", "grok-3-mini")
-        super().__init__(**kwargs)
+class Grok3(_RetiredModelClass):
+    """Deprecated: use ``Grok()``."""
+
+
+class Grok3Mini(_RetiredModelClass):
+    """Deprecated: use ``Grok()``."""
