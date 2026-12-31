@@ -5,7 +5,42 @@ All notable changes to llama-index-llms-grok will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.2] - 2024-11-20
+## [0.2.0] - Unreleased
+
+### Fixed
+- `astream_chat` and `astream_complete` could not be awaited, which broke every LlamaIndex
+  component that streams asynchronously, agents included.
+- Agents and `predict_and_call` failed: the class announced function calling but did not
+  implement it. `Grok` is now a `FunctionCallingLLM`.
+- Images were dropped without notice, and tool results were sent as user messages.
+- Streamed messages held only the last fragment instead of the text so far.
+- Async methods ran the sync client in a thread; they now use the SDK's async client.
+- The API key no longer appears in `repr()` or in LlamaIndex's instrumentation events.
+- The project links on PyPI pointed to a repository that does not exist.
+
+### Added
+- `reasoning_effort`, `temperature`, `max_tokens`, `api_host` and `context_window`.
+- Encrypted reasoning is kept in the message and sent back on the next turn.
+- `built_in_tools`, for the tools that run on xAI's servers, with their citations.
+- `cost_usd`, `reasoning_tokens` and `cached_prompt_tokens` in `additional_kwargs`.
+- A warning when the model has been retired by xAI.
+- Tests that need no network, and CI.
+
+### Changed
+- The default model is `grok-4.7`. xAI retired `grok-4-1-fast-reasoning` in May 2026.
+- `GrokFast` is now `grok-4.3` with reasoning off, and `GrokReasoning` is `grok-4.7`.
+- Structured outputs use xAI's native JSON schema support instead of prompt instructions.
+  Invalid output raises pydantic's `ValidationError`, which is a `ValueError`.
+- Reasoning comes in a `ThinkingBlock`, not in `additional_kwargs["reasoning_content"]`.
+- `raw` no longer repeats the content and role of the message.
+- Requires Python 3.11, like current `llama-index-core`, and `xai-sdk` 1.18.
+
+### Deprecated
+- `GrokCode`, `GrokVision`, `Grok3` and `Grok3Mini`: their models are gone, so they use
+  `grok-4.7`.
+- `show_reasoning`, which has no effect.
+
+## [0.1.2] - 2025-11-20
 
 ### Fixed
 - **CRITICAL FIX**: Fixed `'Response' object is not iterable` error in production usage
@@ -19,7 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Response `raw` attribute now contains a dict with response metadata instead of the xai SDK Response object
 - Dict includes: id, content, role, finish_reason, and usage information
 
-## [0.1.1] - 2024-11-20
+## [0.1.1] - 2025-11-20
 
 ### Added
 - **Full Structured Output Support**: Complete implementation of structured predictions
@@ -53,7 +88,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Improved documentation structure with better navigation
 - Updated all examples to show latest features
 
-## [0.1.0] - 2024-11-20
+## [0.1.0] - 2025-11-20
 
 ### Added
 - **Initial Release**: First stable version of llama-index-llms-grok
@@ -119,94 +154,3 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `xai-sdk>=1.4.0,<2.0.0` - Official xAI SDK
 - `llama-index-core>=0.14.8` - LlamaIndex core with Pydantic v2 support
 - Python >=3.10
-
-## Release Notes
-
-### Version 0.1.1 Highlights
-
-This release adds **complete structured output support**, making Grok fully compatible with LlamaIndex's structured output features. The package now supports:
-
-1. **LLMTextCompletionProgram** - Previously failing with `'Response' object is not iterable`
-2. **as_structured_llm()** - Create LLMs that always return Pydantic models
-3. **Direct structured_predict()** - Cleaner API for structured outputs
-4. **Streaming structured outputs** - Stream partial Pydantic models as they're generated
-
-This brings Grok to feature parity with OpenAI, Anthropic, and Gemini integrations.
-
-### Version 0.1.0 Highlights
-
-The initial release provides:
-
-1. **Full LlamaIndex Integration** - Complete LLM interface implementation
-2. **Token Counting** - Track token usage for all requests
-3. **All Grok Models** - Support for latest models with proper naming
-4. **Streaming & Async** - Full streaming and async/await support
-5. **2M Context Windows** - Support for Grok 4.1's massive context window
-6. **Reasoning Mode** - Native support for reasoning with `<thinking>` tags
-7. **Comprehensive Documentation** - 50+ pages of guides and examples
-
-## Upgrade Guide
-
-### From 0.1.0 to 0.1.1
-
-No breaking changes! All existing code continues to work. New features are additive:
-
-```python
-# OLD WAY (still works)
-import json
-response = llm.complete("Return JSON: {...}")
-data = json.loads(response.text)
-
-# NEW WAY (now also available)
-person = llm.structured_predict(
-    output_cls=Person,
-    prompt=PromptTemplate("Extract: {text}"),
-    text="..."
-)
-```
-
-### Installation
-
-```bash
-# Upgrade to latest
-pip install --upgrade llama-index-llms-grok
-
-# Or install specific version
-pip install llama-index-llms-grok==0.1.1
-```
-
-## Migration from Other Integrations
-
-### From llama-index-llms-openai (OpenAI compatibility mode)
-
-```python
-# Before (OpenAI compatibility)
-from llama_index.llms.openai import OpenAI
-llm = OpenAI(
-    api_key=xai_key,
-    api_base="https://api.x.ai/v1",
-    model="grok-beta"
-)
-
-# After (Native xAI SDK)
-from llama_index_llms_grok import Grok
-llm = Grok(api_key=xai_key)  # Automatic latest model selection
-```
-
-Benefits:
-- ✅ Latest models immediately available
-- ✅ Native reasoning mode support
-- ✅ Better error messages
-- ✅ Structured outputs support
-- ✅ 2M context window support
-
-## Support
-
-- **Issues**: [GitHub Issues](https://github.com/josemedina/llama-index-llms-grok/issues)
-- **Documentation**: [README.md](README.md)
-- **xAI Documentation**: [docs.x.ai](https://docs.x.ai/)
-- **LlamaIndex Documentation**: [docs.llamaindex.ai](https://docs.llamaindex.ai/)
-
-## License
-
-MIT License - see [LICENSE](LICENSE) file for details.
